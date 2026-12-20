@@ -1,3 +1,4 @@
+import { dispatchDenial } from "../dispatchPolicy.ts";
 import {
   CommandId,
   MessageId,
@@ -340,6 +341,15 @@ export class ScheduledTaskService extends Context.Service<
     ) => Effect.Effect<WebhookTriggerResult, ScheduledTaskError>;
   }
 >()("t3/scheduledTasks/ScheduledTaskService") {}
+
+function scheduleDenial(task: ScheduledTask) {
+  return dispatchDenial({
+    threads: [task.threadId],
+    taskId: task.id,
+    issuedAt: Date.parse(task.createdAt),
+    requireOwner: task.createdBy === "agent" && task.threadId === null,
+  });
+}
 
 function taskError(message: string, input?: { taskId?: ScheduledTaskId; cause?: unknown }) {
   return new ScheduledTaskError({
@@ -1380,6 +1390,8 @@ export const layer = Layer.effect(
             threadId: null,
             dispatchFailed: false,
           };
+        const beforeGate = scheduleDenial(active);
+        if (beforeGate) return yield* taskError(beforeGate, { taskId: active.id });
         const parsedNextRunAt =
           active.nextRunAt === null ? Option.none() : DateTime.make(active.nextRunAt);
         if (
@@ -1500,6 +1512,8 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
+        const beforeRun = scheduleDenial(active);
+        if (beforeRun) return yield* taskError(beforeRun, { taskId: active.id });
         if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
         else
           yield* sql
@@ -2198,6 +2212,10 @@ export const layer = Layer.effect(
         runCount: existingTask?.runCount ?? 0,
         ...(gateScript == null ? {} : { gateScript }),
       };
+      if (task.enabled) {
+        const denial = (existingTask && scheduleDenial(existingTask)) ?? scheduleDenial(task);
+        if (denial) return yield* taskError(denial, { taskId: task.id });
+      }
       yield* saveTask(
         task,
         input.requireExisting === true,
@@ -2215,6 +2233,10 @@ export const layer = Layer.effect(
     )(function* (input) {
       const existing = yield* loadTask(input.id);
       if (existing.enabled === input.enabled) return { task: existing };
+      if (input.enabled) {
+        const denial = scheduleDenial(existing);
+        if (denial) return yield* taskError(denial, { taskId: existing.id });
+      }
       if (
         input.enabled &&
         existing.schedule.type === "webhook" &&

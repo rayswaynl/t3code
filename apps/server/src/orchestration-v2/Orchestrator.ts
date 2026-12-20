@@ -1,3 +1,4 @@
+import { dispatchDenial, isAgentWork } from "../dispatchPolicy.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import type {
@@ -2939,6 +2940,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelSelection,
         providerInstanceId: modelSelection.instanceId,
       };
+      // Hold only the stale item. Other queued work can still advance.
+      if (
+        queuedMessage &&
+        isAgentWork(queuedMessage) &&
+        dispatchDenial({
+          threads: [threadId, queuedMessage.senderThreadId],
+          taskId: queuedMessage.scheduledTaskId,
+          issuedAt: DateTime.toEpochMillis(queuedRun.requestedAt),
+        })
+      ) {
+        yield* writeSystemEvents([
+          {
+            type: "run.updated",
+            threadId,
+            runId: queuedRun.id,
+            providerInstanceId: queuedRun.providerInstanceId,
+            occurredAt: yield* DateTime.now,
+            payload: { ...storedQueuedRun, queueHeld: true },
+          },
+        ]);
+        return "policyHold" as const;
+      }
       // A limited provider would fail and consume every waiting message.
       if (
         usageLimitHoldsQueue(
@@ -3822,13 +3845,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
   );
 
-  // A provider failure hold leaves buffered wakes unheld, so a second pass starts the first one.
-  const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
-    startNextQueuedRunOnce(...args).pipe(
-      Effect.flatMap((wakeLeftUnheld) =>
-        wakeLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
-      ),
-    );
+  // Each policy hold removes one stale item from consideration. A provider
+  // failure can also leave a buffered wake available behind the held work.
+  const startNextQueuedRun = Effect.fn("Orchestrator.advanceQueue")(function* (
+    ...args: Parameters<typeof startNextQueuedRunOnce>
+  ) {
+    let remaining = yield* startNextQueuedRunOnce(...args);
+    while (remaining === "policyHold") remaining = yield* startNextQueuedRunOnce(args[0]);
+    if (remaining === true) yield* startNextQueuedRunOnce(args[0]);
+  });
 
   const readContinuationStartRetry = Effect.fnUntraced(function* (
     threadId: ThreadId,
@@ -19029,6 +19054,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     if (Option.isSome(existingReceipt)) {
       return yield* replayCommandReceipt(command, existingReceipt.value);
+    }
+
+    // Replays above return an existing result without launching anything.
+    if (
+      command.type === "delegated_task.request" ||
+      (command.type === "message.dispatch" &&
+        command.restartContinuationOfRunId === undefined &&
+        isAgentWork(command))
+    ) {
+      const reason = dispatchDenial({
+        threads:
+          command.type === "delegated_task.request"
+            ? [command.parentThreadId]
+            : [command.senderThreadId, command.threadId],
+        taskId: command.type === "message.dispatch" ? command.scheduledTaskId : undefined,
+        issuedAt: DateTime.toEpochMillis(yield* DateTime.now),
+      });
+      if (reason)
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: reason,
+        });
     }
 
     // Recheck under the lock; the user may have raised modes since sender preflight.

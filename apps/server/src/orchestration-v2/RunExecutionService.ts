@@ -1,3 +1,4 @@
+import { dispatchDenial } from "../dispatchPolicy.ts";
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -752,6 +753,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
     OrchestrationV2ProviderThread | undefined,
     ProviderAdapter.ProviderAdapterError
   >;
+  readonly agentWork?: boolean;
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
@@ -2666,7 +2668,7 @@ export const layer: Layer.Layer<
           input.message.attachments.length === 0 &&
           input.message.text.trim().toLowerCase() === "/compact";
         const { message: _message, ...resumeInput } = turnInput;
-        const startTurn =
+        const startTurn = () =>
           input.resume === true
             ? (input.session.resumeTurn?.({ ...resumeInput, messageId: input.message.messageId }) ??
               Effect.fail(
@@ -2712,7 +2714,35 @@ export const layer: Layer.Layer<
                             ),
                     ),
                   );
-        yield* Effect.andThen(shouldStart, startTurn).pipe(
+        const guardedStart = Effect.suspend(() => {
+          if (
+            !input.resume &&
+            (input.agentWork ??
+              (input.message.createdBy === "agent" || input.message.scheduledTaskId !== undefined))
+          ) {
+            const reason = dispatchDenial({
+              threads: [
+                input.run.threadId,
+                input.message.senderThreadId,
+                input.run.ordinal === 1 ? input.appThread.lineage.parentThreadId : null,
+              ],
+              taskId: input.message.scheduledTaskId,
+              issuedAt: DateTime.toEpochMillis(input.run.requestedAt),
+            });
+            if (reason)
+              return Effect.fail(
+                new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: input.session.driver,
+                  threadId: input.run.threadId,
+                  providerThreadId: input.providerThread.id,
+                  runId: input.run.id,
+                  cause: new Error(reason),
+                }),
+              );
+          }
+          return startTurn();
+        });
+        yield* Effect.andThen(shouldStart, guardedStart).pipe(
           Effect.tap(() => launches.accepted(input.attempt.id)),
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.

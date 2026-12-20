@@ -1,3 +1,4 @@
+import { dispatchDenial, dispatchPolicyPath, startsWork } from "../dispatchPolicy.ts";
 import {
   type EnvironmentId,
   type OrchestrationV2LinkOrigin,
@@ -508,9 +509,21 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
   // The MCP result of a declared failure is its message, so its code is noted here for analytics.
   for (const [name, handle] of Object.entries(handlers)) {
     handlers[name] = (params: unknown) =>
-      (handle as (params: unknown) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>)(
-        params,
-      ).pipe(
+      Effect.gen(function* () {
+        if (dispatchPolicyPath() !== undefined && startsWork(name, params)) {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const reason = dispatchDenial({
+            threads: [scope.thread?.threadId],
+            environmentId: scope.environmentId,
+            issuedAt: scope.issuedAt,
+          });
+          if (reason)
+            return yield* new OrchestratorMcpFailure({ code: "invalid_request", message: reason });
+        }
+        return yield* (
+          handle as (params: unknown) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>
+        )(params);
+      }).pipe(
         Effect.tapError(
           Effect.fnUntraced(function* (error) {
             const failure = yield* ToolFailures.ToolCallFailure;

@@ -1,3 +1,4 @@
+import { dispatchPolicyFixture } from "../dispatchPolicyFixture.ts";
 import * as NodeUtil from "node:util";
 
 import { assert, it } from "@effect/vitest";
@@ -572,6 +573,43 @@ it.effect("a restart still sends today's slot when the stored time is from anoth
     assert.deepEqual(launches, ["Run task"]);
     assert.equal(row?.next_run_at, nextSlotIso);
   }),
+);
+
+it.effect("rollover blocks an existing timer and re-enabling it, but allows pausing", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const projectId = ProjectId.make("project:test");
+    const threadId = ThreadId.make("thread:timer");
+    const layer = makeScheduledTaskServiceLayer({ sql });
+    yield* Effect.gen(function* () {
+      yield* seedThread(threadId, projectId);
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        title: "Check orchestration",
+        prompt: "Check progress",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 60_000 },
+        projectId,
+        threadId,
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      const fixture = dispatchPolicyFixture();
+      try {
+        fixture.drain(threadId);
+        const denied = yield* service.runNow({ id: task.id }).pipe(Effect.flip);
+        assert.include(denied.message, "draining");
+        yield* service.setEnabled({ id: task.id, enabled: false });
+        const enable = yield* service.setEnabled({ id: task.id, enabled: true }).pipe(Effect.flip);
+        assert.include(enable.message, "draining");
+        assert.equal((yield* service.list()).tasks[0]?.runCount, 0);
+      } finally {
+        fixture.close();
+      }
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect("thread cleanup notifies subscribers and a finishing run cannot recreate the task", () =>

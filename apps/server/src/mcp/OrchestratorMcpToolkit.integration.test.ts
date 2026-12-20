@@ -1,3 +1,4 @@
+import { dispatchPolicyFixture } from "../dispatchPolicyFixture.ts";
 import * as NodeURL from "node:url";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -305,6 +306,41 @@ describe("orchestrator MCP toolkit", () => {
             );
 
         const delegationStartSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
+        const fixture = dispatchPolicyFixture();
+        try {
+          fixture.drain(parentThreadId, invocation.environmentId);
+          const denied = yield* invoke("delegate_task", {
+            task: delegatedPrompt,
+            mode: "async",
+            clientRequestId: "drain-test",
+          });
+          expect(denied.isError).toBe(true);
+          expect(JSON.stringify(denied.content)).toContain("draining");
+          // Internal dispatch must enforce the same rule without an MCP handler.
+          const parent = (yield* orchestrator.getThreadRecords(parentThreadId, ["runs"])).runs[0]!;
+          const failure = yield* orchestrator
+            .dispatch({
+              type: "delegated_task.request",
+              commandId: CommandId.make("command:denied-child"),
+              parentThreadId,
+              parentRunId: parent.id,
+              parentNodeId: parent.rootNodeId!,
+              task: delegatedPrompt,
+              modelSelection: codexSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdBy: "agent",
+              creationSource: "mcp",
+            })
+            .pipe(Effect.flip);
+          expect(failure._tag).toBe("OrchestratorDispatchError");
+          expect(String("cause" in failure ? failure.cause : "")).toContain("draining");
+          expect(yield* orchestrator.getThreadEventSequence(parentThreadId)).toBe(
+            delegationStartSequence,
+          );
+        } finally {
+          fixture.close();
+        }
         const delegatedCall = yield* invoke("delegate_task", {
           task: delegatedPrompt,
           target: {
